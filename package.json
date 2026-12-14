@@ -1,0 +1,12 @@
+{
+  "name": "atul-ai-server",
+  "version": "1.0.0",
+  "description": "Backend server with automatic Gemini model fallback and image support",
+  "main": "server.js",
+  "scripts": {
+    "start": "node server.js"
+  },
+  "dependencies": {
+    "express": "^4.19.2"
+  }
+}
