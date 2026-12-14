@@ -5,13 +5,23 @@ const fs = require('fs');
 const app = express();
 const PORT = process.env.PORT || 3000;
 
+// CORS हेडर ताकि localhost या किसी अन्य origin से fetch ब्लॉक न हो
+app.use((req, res, next) => {
+  res.header('Access-Control-Allow-Origin', '*');
+  res.header('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
+  res.header('Access-Control-Allow-Headers', 'Content-Type, Authorization');
+  if (req.method === 'OPTIONS') {
+    return res.sendStatus(200);
+  }
+  next();
+});
+
 app.use(express.json());
 
 const publicDir = path.join(__dirname, 'public');
 const rootIndexHtml = path.join(__dirname, 'index.html');
 const publicIndexHtml = path.join(publicDir, 'index.html');
 
-// यदि public फ़ोल्डर मौजूद है तो उसे static सर्व करें, वरना मुख्य फ़ोल्डर को
 if (fs.existsSync(publicDir)) {
   app.use(express.static(publicDir));
 }
@@ -20,7 +30,6 @@ app.use(express.static(__dirname));
 const GEMINI_API_KEY = process.env.GEMINI_API_KEY;
 const IMAGE_API_KEY = process.env.IMAGE_API_KEY;
 
-// मॉडल वर्ज़न/नाम बदलने पर अपने आप अगले मॉडल को आज़माने की लिस्ट
 const CANDIDATE_MODELS = [
   process.env.GEMINI_MODEL,
   'gemini-2.5-flash',
@@ -69,7 +78,6 @@ async function generateWithAutoModelFallback(promptText) {
   throw new Error(lastError);
 }
 
-// 1. चैट (Chat) रूट
 app.post('/api/chat', async (req, res) => {
   try {
     if (!GEMINI_API_KEY) {
@@ -91,7 +99,6 @@ app.post('/api/chat', async (req, res) => {
   }
 });
 
-// 2. इमेज (Image) रूट
 app.post('/api/image', async (req, res) => {
   try {
     const { prompt } = req.body;
@@ -110,7 +117,6 @@ app.post('/api/image', async (req, res) => {
   }
 });
 
-// मुख्य पेज: पहले public/index.html देखें, न मिले तो ./index.html भेजें
 app.get('/', (req, res) => {
   if (fs.existsSync(publicIndexHtml)) {
     return res.sendFile(publicIndexHtml);
