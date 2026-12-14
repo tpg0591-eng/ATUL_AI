@@ -1,16 +1,26 @@
 const express = require('express');
 const path = require('path');
+const fs = require('fs');
 
 const app = express();
 const PORT = process.env.PORT || 3000;
 
 app.use(express.json());
-app.use(express.static(path.join(__dirname, 'public')));
+
+const publicDir = path.join(__dirname, 'public');
+const rootIndexHtml = path.join(__dirname, 'index.html');
+const publicIndexHtml = path.join(publicDir, 'index.html');
+
+// यदि public फ़ोल्डर मौजूद है तो उसे static सर्व करें, वरना मुख्य फ़ोल्डर को
+if (fs.existsSync(publicDir)) {
+  app.use(express.static(publicDir));
+}
+app.use(express.static(__dirname));
 
 const GEMINI_API_KEY = process.env.GEMINI_API_KEY;
 const IMAGE_API_KEY = process.env.IMAGE_API_KEY;
 
-// यदि मुख्य मॉडल का वर्ज़न/नाम बदल जाए या उपलब्ध न हो, तो यह लिस्ट खुद से अगले मॉडल को आज़माएगी
+// मॉडल वर्ज़न/नाम बदलने पर अपने आप अगले मॉडल को आज़माने की लिस्ट
 const CANDIDATE_MODELS = [
   process.env.GEMINI_MODEL,
   'gemini-2.5-flash',
@@ -19,7 +29,6 @@ const CANDIDATE_MODELS = [
   'gemini-1.5-flash'
 ].filter(Boolean);
 
-// संभावित मॉडल लिस्ट से काम करने वाले मॉडल को अपने आप चुनने और आज़माने का फंक्शन
 async function generateWithAutoModelFallback(promptText) {
   let lastError = 'किसी भी Gemini मॉडल से जवाब नहीं मिल सका।';
 
@@ -45,7 +54,6 @@ async function generateWithAutoModelFallback(promptText) {
       const msg = data.error?.message || `HTTP ${response.status}`;
       lastError = `${modelName}: ${msg}`;
 
-      // यदि मॉडल न मिले (404) या सपोर्ट न करे, तो बिना रुके अगले मॉडल पर जाएं
       const shouldTryNext =
         response.status === 404 ||
         /not found|not supported|deprecated|invalid model/i.test(msg);
@@ -61,7 +69,7 @@ async function generateWithAutoModelFallback(promptText) {
   throw new Error(lastError);
 }
 
-// 1. बातचीत (Chat) रूट — अपने आप सही मॉडल चुनकर जवाब लाएगा
+// 1. चैट (Chat) रूट
 app.post('/api/chat', async (req, res) => {
   try {
     if (!GEMINI_API_KEY) {
@@ -83,7 +91,7 @@ app.post('/api/chat', async (req, res) => {
   }
 });
 
-// 2. इमेज बनाने (Image Generation) रूट
+// 2. इमेज (Image) रूट
 app.post('/api/image', async (req, res) => {
   try {
     const { prompt } = req.body;
@@ -102,9 +110,15 @@ app.post('/api/image', async (req, res) => {
   }
 });
 
-// मुख्य पेज
+// मुख्य पेज: पहले public/index.html देखें, न मिले तो ./index.html भेजें
 app.get('/', (req, res) => {
-  res.sendFile(path.join(__dirname, 'public', 'index.html'));
+  if (fs.existsSync(publicIndexHtml)) {
+    return res.sendFile(publicIndexHtml);
+  }
+  if (fs.existsSync(rootIndexHtml)) {
+    return res.sendFile(rootIndexHtml);
+  }
+  res.status(404).send('index.html नहीं मिली। कृपया रिपॉजिटरी में index.html जोड़ें।');
 });
 
 app.listen(PORT, () => {
