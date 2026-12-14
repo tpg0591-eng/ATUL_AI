@@ -27,13 +27,12 @@ if (fs.existsSync(publicDir)) {
 }
 app.use(express.static(__dirname));
 
-// Environment Variables से कीज़ सुरक्षित रूप से पढ़ना (नए-पुराने संभावित नामों के साथ)
+// Environment Variables से कीज़ सुरक्षित रूप से पढ़ना
 function readEnvList(names) {
   const list = [];
   for (const name of names) {
     const val = process.env[name];
     if (typeof val === 'string' && val.trim()) {
-      // यदि किसी ने कॉमा से दो कीज़ भी एक साथ डाल दी हों तो उन्हें भी अलग कर लें
       val
         .split(',')
         .map((s) => s.trim())
@@ -74,6 +73,8 @@ function getKeysConfig() {
     'POLLINATIONS_API_KEY'
   ]);
 
+  const appName = (process.env.APP_NAME || 'Atul AI').trim();
+
   const preferredGeminiModel = (
     process.env.GEMINI_MODEL ||
     process.env.CHAT_MODEL ||
@@ -82,9 +83,7 @@ function getKeysConfig() {
     .replace(/^models\//, '')
     .trim();
 
-  const preferredOpenAiModel = (
-    process.env.OPENAI_MODEL || ''
-  ).trim();
+  const preferredOpenAiModel = (process.env.OPENAI_MODEL || '').trim();
 
   const preferredReplicateModel = (
     process.env.REPLICATE_IMAGE_MODEL ||
@@ -93,6 +92,7 @@ function getKeysConfig() {
   ).trim();
 
   return {
+    appName,
     geminiKeys,
     openaiKeys,
     replicateTokens,
@@ -103,7 +103,16 @@ function getKeysConfig() {
   };
 }
 
-// कैश ताकि हर सवाल पर बार-बार मॉडल सूची खोजने में समय बर्बाद न हो
+function buildIdentityPrompt(appName) {
+  return [
+    'आप एक AI असिस्टेंट हैं।',
+    `यह ऐप "${appName}" है।`,
+    'इसे अतुल कुमार ने बनाया है, जो ढिलावली के रहने वाले हैं, जिनका ज़िला कासगंज है और वे उत्तर प्रदेश के निवासी हैं।',
+    'जब भी कोई आपसे आपकी पहचान, ऐप के नाम या बनाने वाले के बारे में पूछे, तो ये तीनों बातें स्पष्ट और सरल रूप में बताएं।',
+    'अन्य सभी सवालों का जवाब भी स्पष्ट, तेज़ और मददगार अंदाज़ में दें।'
+  ].join(' ');
+}
+
 let modelCache = {
   geminiModels: [],
   workingGeminiModel: '',
@@ -124,7 +133,7 @@ function isChatTextModel(modelName) {
   return true;
 }
 
-// टाइमआउट के साथ fetch ताकि कोई भी रिक्वेस्ट लंबे समय तक न अटके
+// टाइमआउट के साथ fetch ताकि कोई रिक्वेस्ट लंबे समय तक न अटके
 async function fetchWithTimeout(url, options = {}, timeoutMs = 12000) {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
@@ -140,6 +149,7 @@ app.get('/api/health', (req, res) => {
   const cfg = getKeysConfig();
   res.json({
     ok: true,
+    appName: cfg.appName,
     chatPair: {
       geminiKeysCount: cfg.geminiKeys.length,
       openaiKeysCount: cfg.openaiKeys.length,
@@ -195,7 +205,7 @@ async function discoverGeminiModels(geminiKeys, preferredModel) {
           }
         }
       } catch (_) {
-        // अगली की या डिफ़ॉल्ट मॉडल पर चलें
+        // अगली की या डिफ़ॉल्ट मॉडल पर आगे बढ़ें
       }
     }
   }
@@ -205,12 +215,13 @@ async function discoverGeminiModels(geminiKeys, preferredModel) {
   );
 }
 
-// पेयर 1A: Gemini से चैट जवाब लाना (मल्टी-की + मल्टी-मॉडल ऑटो-हील)
+// पेयर 1A: Gemini से चैट जवाब लाना (पहचान निर्देश + मल्टी-की + मल्टी-मॉडल फ़ॉलबैक)
 async function runGeminiPair(promptText, cfg) {
   if (!cfg.geminiKeys.length) {
     throw new Error('Gemini की उपलब्ध नहीं है।');
   }
 
+  const identityPrompt = buildIdentityPrompt(cfg.appName);
   const models = await discoverGeminiModels(cfg.geminiKeys, cfg.preferredGeminiModel);
   let lastErr = 'Gemini से जवाब नहीं मिल सका।';
 
@@ -224,6 +235,9 @@ async function runGeminiPair(promptText, cfg) {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify({
+              systemInstruction: {
+                parts: [{ text: identityPrompt }]
+              },
               contents: [{ parts: [{ text: promptText }] }]
             })
           },
@@ -246,7 +260,7 @@ async function runGeminiPair(promptText, cfg) {
 
         lastErr = data.error?.message || `HTTP ${res.status}`;
       } catch (err) {
-        lastErr = err.name === 'AbortError' ? 'Gemini Timeout' : err.message;
+        lastErr = err && err.name === 'AbortError' ? 'Gemini Timeout' : (err && err.message) || 'Gemini त्रुटि';
       }
     }
   }
@@ -260,6 +274,7 @@ async function runOpenAiPair(promptText, cfg) {
     throw new Error('OpenAI की उपलब्ध नहीं है।');
   }
 
+  const identityPrompt = buildIdentityPrompt(cfg.appName);
   const models = [
     cfg.preferredOpenAiModel,
     modelCache.workingOpenAiModel,
@@ -283,10 +298,7 @@ async function runOpenAiPair(promptText, cfg) {
             body: JSON.stringify({
               model,
               messages: [
-                {
-                  role: 'system',
-                  content: 'आप एक तेज़ और मददगार AI असिस्टेंट हैं। स्पष्ट और सरल भाषा में जवाब दें।'
-                },
+                { role: 'system', content: identityPrompt },
                 { role: 'user', content: promptText }
               ]
             })
@@ -305,7 +317,7 @@ async function runOpenAiPair(promptText, cfg) {
 
         lastErr = data.error?.message || `HTTP ${res.status}`;
       } catch (err) {
-        lastErr = err.name === 'AbortError' ? 'OpenAI Timeout' : err.message;
+        lastErr = err && err.name === 'AbortError' ? 'OpenAI Timeout' : (err && err.message) || 'OpenAI त्रुटि';
       }
     }
   }
@@ -427,7 +439,7 @@ async function runReplicateImagePair(prompt, cfg) {
 
         lastErr = prediction?.error || 'Replicate से इमेज URL नहीं मिला।';
       } catch (err) {
-        lastErr = err.name === 'AbortError' ? 'Replicate Timeout' : err.message;
+        lastErr = err && err.name === 'AbortError' ? 'Replicate Timeout' : (err && err.message) || 'Replicate त्रुटि';
       }
     }
   }
@@ -492,212 +504,3 @@ app.use((err, req, res, next) => {
 app.listen(PORT, () => {
   console.log(`Server running on port ${PORT}`);
 });
-// =========================================================================
-// सबसे आखिर में जुड़ने वाला पहचान (Identity) व सुरक्षित चैट ओवरराइड कोड
-// =========================================================================
-(() => {
-  if (typeof app === 'undefined' || typeof fetch === 'undefined') return;
-
-  const APP_BRAND_NAME = (process.env.APP_NAME || 'Atul AI').trim();
-
-  const IDENTITY_INSTRUCTION = [
-    'आप एक AI असिस्टेंट हैं।',
-    `यह ऐप "${APP_BRAND_NAME}" है।`,
-    'इसे अतुल कुमार ने बनाया है, जो ढिलावली के रहने वाले हैं, जिनका ज़िला कासगंज है और वे उत्तर प्रदेश के निवासी हैं।',
-    'जब भी कोई आपसे आपकी पहचान, ऐप के नाम या बनाने वाले के बारे में पूछे, तो ये तीनों बातें स्पष्ट और सरल रूप में बताएं।',
-    'बाकी सभी सवालों का जवाब भी स्पष्ट, तेज़ और मददगार अंदाज़ में दें।'
-  ].join(' ');
-
-  function collectEnvKeys(names) {
-    const keys = [];
-    for (const name of names) {
-      const val = process.env[name];
-      if (typeof val === 'string' && val.trim()) {
-        val
-          .split(',')
-          .map((s) => s.trim())
-          .filter(Boolean)
-          .forEach((k) => {
-            if (!keys.includes(k)) keys.push(k);
-          });
-      }
-    }
-    return keys;
-  }
-
-  function isTextChatModelName(name) {
-    if (!name || typeof name !== 'string') return false;
-    const clean = name.replace(/^models\//, '').toLowerCase();
-    if (!clean.includes('gemini')) return false;
-    if (/(tts|audio|live|embedding|imagen|veo|lyria|aqa)/i.test(clean)) return false;
-    return true;
-  }
-
-  async function safeFetch(url, options = {}, timeoutMs = 12000) {
-    const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), timeoutMs);
-    try {
-      return await fetch(url, { ...options, signal: controller.signal });
-    } finally {
-      clearTimeout(timer);
-    }
-  }
-
-  async function askGeminiWithIdentity(prompt, geminiKeys) {
-    const preferred = (process.env.GEMINI_MODEL || '').replace(/^models\//, '').trim();
-    const candidateModels = [
-      preferred,
-      'gemini-2.5-flash',
-      'gemini-2.5-flash-lite',
-      'gemini-2.0-flash',
-      'gemini-2.0-flash-lite'
-    ].filter((m, idx, arr) => m && isTextChatModelName(m) && arr.indexOf(m) === idx);
-
-    let lastError = 'Gemini से जवाब नहीं मिल सका।';
-
-    for (const modelName of candidateModels) {
-      for (const apiKey of geminiKeys) {
-        try {
-          const endpoint = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(modelName)}:generateContent?key=${encodeURIComponent(apiKey)}`;
-          const resp = await safeFetch(
-            endpoint,
-            {
-              method: 'POST',
-              headers: { 'Content-Type': 'application/json' },
-              body: JSON.stringify({
-                systemInstruction: {
-                  parts: [{ text: IDENTITY_INSTRUCTION }]
-                },
-                contents: [{ parts: [{ text: prompt }] }]
-              })
-            },
-            12000
-          );
-
-          const json = await resp.json().catch(() => ({}));
-          if (resp.ok) {
-            const text =
-              json.candidates?.[0]?.content?.parts
-                ?.map((p) => p.text)
-                .filter(Boolean)
-                .join('\n') || '';
-            if (text.trim()) {
-              return { reply: text.trim(), modelUsed: `Gemini (${modelName})` };
-            }
-          }
-          lastError = json.error?.message || `HTTP ${resp.status}`;
-        } catch (err) {
-          lastError = err && err.name === 'AbortError' ? 'Gemini Timeout' : (err && err.message) || 'Gemini त्रुटि';
-        }
-      }
-    }
-
-    throw new Error(lastError);
-  }
-
-  async function askOpenAiWithIdentity(prompt, openaiKeys) {
-    const preferred = (process.env.OPENAI_MODEL || '').trim();
-    const candidateModels = [preferred, 'gpt-4o-mini', 'gpt-4.1-mini'].filter(
-      (m, idx, arr) => m && arr.indexOf(m) === idx
-    );
-
-    let lastError = 'OpenAI से जवाब नहीं मिल सका।';
-
-    for (const model of candidateModels) {
-      for (const apiKey of openaiKeys) {
-        try {
-          const resp = await safeFetch(
-            'https://api.openai.com/v1/chat/completions',
-            {
-              method: 'POST',
-              headers: {
-                'Content-Type': 'application/json',
-                Authorization: `Bearer ${apiKey}`
-              },
-              body: JSON.stringify({
-                model,
-                messages: [
-                  { role: 'system', content: IDENTITY_INSTRUCTION },
-                  { role: 'user', content: prompt }
-                ]
-              })
-            },
-            12000
-          );
-
-          const json = await resp.json().catch(() => ({}));
-          if (resp.ok) {
-            const text = json.choices?.[0]?.message?.content?.trim() || '';
-            if (text) {
-              return { reply: text, modelUsed: `OpenAI (${model})` };
-            }
-          }
-          lastError = json.error?.message || `HTTP ${resp.status}`;
-        } catch (err) {
-          lastError = err && err.name === 'AbortError' ? 'OpenAI Timeout' : (err && err.message) || 'OpenAI त्रुटि';
-        }
-      }
-    }
-
-    throw new Error(lastError);
-  }
-
-  // Express राउटर स्टैक में सबसे ऊपर लगाकर पहले से मौजूद /api/chat से पहले चलाना
-  app.post('/api/chat', async (req, res, next) => {
-    try {
-      const prompt = typeof req.body?.prompt === 'string' ? req.body.prompt.trim() : '';
-      if (!prompt) {
-        return res.status(400).json({ error: 'कृपया कोई सवाल या मैसेज लिखें।' });
-      }
-
-      const geminiKeys = collectEnvKeys([
-        'GEMINI_API_KEY',
-        'GEMINI_KEY',
-        'GOOGLE_API_KEY',
-        'GEMINI_API_KEY_1',
-        'GEMINI_API_KEY_2'
-      ]);
-      const openaiKeys = collectEnvKeys(['OPENAI_API_KEY', 'OPENAI_KEY', 'OPENAI_BACKUP_KEY']);
-
-      if (!geminiKeys.length && !openaiKeys.length) {
-        return res.status(400).json({
-          error: 'सर्वर में GEMINI_API_KEY या OPENAI_API_KEY सेट नहीं है।'
-        });
-      }
-
-      const errors = [];
-
-      if (geminiKeys.length) {
-        try {
-          const gRes = await askGeminiWithIdentity(prompt, geminiKeys);
-          return res.json({ reply: gRes.reply, modelUsed: gRes.modelUsed });
-        } catch (err) {
-          errors.push(`Gemini: ${err.message}`);
-        }
-      }
-
-      if (openaiKeys.length) {
-        try {
-          const oRes = await askOpenAiWithIdentity(prompt, openaiKeys);
-          return res.json({ reply: oRes.reply, modelUsed: oRes.modelUsed });
-        } catch (err) {
-          errors.push(`OpenAI: ${err.message}`);
-        }
-      }
-
-      return res.status(500).json({
-        error: errors.join(' | ') || 'बातचीत में त्रुटि आई।'
-      });
-    } catch (err) {
-      return next(err);
-    }
-  });
-
-  // Express के stack में इस नए '/api/chat' को सबसे पहले स्थान पर ले जाना ताकि पुराना '/api/chat' इसे न ढके
-  if (app._router && Array.isArray(app._router.stack)) {
-    const addedLayer = app._router.stack.pop();
-    if (addedLayer) {
-      app._router.stack.unshift(addedLayer);
-    }
-  }
-})();
