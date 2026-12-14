@@ -34,7 +34,17 @@ let cachedModels = null;
 let cachedAt = 0;
 const CACHE_TTL_MS = 1000 * 60 * 60; // 1 घंटा कैश
 
-// टाइमआउट के साथ fetch ताकि कोई रिक्वेस्ट कभी घंटों/मिनटों तक न अटके
+// TTS, ऑडियो, लाइव, इमेज या एम्बेडिंग मॉडलों को चैट सूची से हटाने का फ़िल्टर
+function isChatTextModel(modelName) {
+  if (!modelName || typeof modelName !== 'string') return false;
+  const clean = modelName.replace(/^models\//, '').toLowerCase();
+  if (!clean.includes('gemini')) return false;
+  if (/(tts|audio|live|embedding|imagen|veo|lyria|aqa)/i.test(clean)) {
+    return false;
+  }
+  return true;
+}
+
 async function fetchWithTimeout(url, options = {}, timeoutMs = 10000) {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
@@ -54,40 +64,60 @@ app.get('/api/health', (req, res) => {
   });
 });
 
-async function fetchAvailableModelsFast() {
+async function fetchAvailableChatModels() {
   const now = Date.now();
-  if (cachedModels && now - cachedAt < CACHE_TTL_MS) {
+  if (cachedModels && cachedModels.length > 0 && now - cachedAt < CACHE_TTL_MS) {
     return cachedModels;
   }
 
-  try {
-    const url = `https://generativelanguage.googleapis.com/v1beta/models?key=${encodeURIComponent(GEMINI_API_KEY)}`;
-    const res = await fetchWithTimeout(url, {}, 6000);
-    if (!res.ok) return [];
-    const data = await res.json();
-    if (!Array.isArray(data.models)) return [];
+  const defaults = [
+    process.env.GEMINI_MODEL,
+    'gemini-2.5-flash',
+    'gemini-2.5-flash-lite',
+    'gemini-2.0-flash',
+    'gemini-2.0-flash-lite'
+  ]
+    .map((m) => (typeof m === 'string' ? m.replace(/^models\//, '').trim() : ''))
+    .filter((m) => isChatTextModel(m));
 
-    const models = data.models
-      .filter(
-        (m) =>
-          typeof m.name === 'string' &&
-          m.name.includes('gemini') &&
-          (!Array.isArray(m.supportedGenerationMethods) ||
-            m.supportedGenerationMethods.includes('generateContent'))
-      )
-      .map((m) => m.name.replace(/^models\//, ''));
-
-    if (models.length > 0) {
-      cachedModels = models;
-      cachedAt = now;
+  let discovered = [];
+  if (GEMINI_API_KEY) {
+    try {
+      const url = `https://generativelanguage.googleapis.com/v1beta/models?key=${encodeURIComponent(GEMINI_API_KEY)}`;
+      const res = await fetchWithTimeout(url, {}, 6000);
+      if (res.ok) {
+        const data = await res.json();
+        if (Array.isArray(data.models)) {
+          discovered = data.models
+            .filter(
+              (m) =>
+                typeof m.name === 'string' &&
+                isChatTextModel(m.name) &&
+                (!Array.isArray(m.supportedGenerationMethods) ||
+                  m.supportedGenerationMethods.includes('generateContent'))
+            )
+            .map((m) => m.name.replace(/^models\//, ''));
+        }
+      }
+    } catch (_) {
+      // अनदेखा करें, डिफ़ॉल्ट सूची काम करेगी
     }
-    return models;
-  } catch (_) {
-    return [];
   }
+
+  // डिफ़ॉल्ट तेज़ चैट मॉडलों को आगे रखें और लाइव सूची के बाकी चैट मॉडलों को पीछे जोड़ें
+  const merged = [...defaults, ...discovered].filter(
+    (item, idx, arr) => item && isChatTextModel(item) && arr.indexOf(item) === idx
+  );
+
+  if (merged.length > 0) {
+    cachedModels = merged;
+    cachedAt = now;
+  }
+
+  return merged.length > 0 ? merged : ['gemini-2.5-flash', 'gemini-2.0-flash'];
 }
 
-async function callGeminiModel(modelName, promptText) {
+async function callGeminiChat(modelName, promptText) {
   const url = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(modelName)}:generateContent?key=${encodeURIComponent(GEMINI_API_KEY)}`;
   const response = await fetchWithTimeout(
     url,
@@ -120,42 +150,28 @@ async function callGeminiModel(modelName, promptText) {
 }
 
 async function generateFastReply(promptText) {
-  const primaryModels = [
-    process.env.GEMINI_MODEL,
-    ...(cachedModels || []),
-    'gemini-2.5-flash',
-    'gemini-2.5-flash-lite',
-    'gemini-2.0-flash'
-  ]
-    .map((m) => (typeof m === 'string' ? m.trim() : ''))
-    .filter((m, idx, arr) => m && arr.indexOf(m) === idx)
-    .slice(0, 4); // ज़्यादा से ज़्यादा 4 तेज़ मॉडल
-
+  const candidates = await fetchAvailableChatModels();
   let lastError = 'जवाब नहीं मिल सका।';
 
-  for (const modelName of primaryModels) {
+  for (const modelName of candidates) {
+    if (!isChatTextModel(modelName)) continue;
+
     try {
-      const reply = await callGeminiModel(modelName, promptText);
-      cachedModels = [modelName, ...(cachedModels || []).filter((x) => x !== modelName)];
+      const reply = await callGeminiChat(modelName, promptText);
+      // सफल हुए मॉडल को सबसे ऊपर रखें
+      cachedModels = [modelName, ...candidates.filter((m) => m !== modelName)];
       cachedAt = Date.now();
       return { reply, modelUsed: modelName };
     } catch (err) {
-      lastError = err.name === 'AbortError' ? `${modelName}: समय सीमा समाप्त (Timeout)` : `${modelName}: ${err.message}`;
-      if (/API key not valid|API_KEY_INVALID/i.test(err.message)) {
-        throw new Error('GEMINI_API_KEY सही नहीं है।');
-      }
-    }
-  }
+      const msg = err.message || 'त्रुटि';
+      lastError = `${modelName}: ${msg}`;
 
-  // यदि ऊपर के मॉडलों से नहीं चला तो एक बार लाइव सूची से पहला उपलब्ध मॉडल लेकर आज़माएं
-  const discovered = await fetchAvailableModelsFast();
-  for (const modelName of discovered.slice(0, 2)) {
-    if (primaryModels.includes(modelName)) continue;
-    try {
-      const reply = await callGeminiModel(modelName, promptText);
-      return { reply, modelUsed: modelName };
-    } catch (err) {
-      lastError = err.name === 'AbortError' ? `${modelName}: समय सीमा समाप्त (Timeout)` : `${modelName}: ${err.message}`;
+      if (/API key not valid|API_KEY_INVALID/i.test(msg)) {
+        throw new Error('GEMINI_API_KEY सही नहीं है। कृपया Render में सही की डालें।');
+      }
+
+      // कोटा/रेट लिमिट/मॉडल न मिलने पर अगले चैट मॉडल पर तुरंत आगे बढ़ें
+      continue;
     }
   }
 
