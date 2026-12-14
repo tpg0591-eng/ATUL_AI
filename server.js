@@ -5,7 +5,7 @@ const fs = require('fs');
 const app = express();
 const PORT = process.env.PORT || 3000;
 
-// CORS हेडर
+// CORS हेडर ताकि किसी भी ब्राउज़र या वेबव्यू से आसानी से कनेक्ट हो सके
 app.use((req, res, next) => {
   res.header('Access-Control-Allow-Origin', '*');
   res.header('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
@@ -27,14 +27,93 @@ if (fs.existsSync(publicDir)) {
 }
 app.use(express.static(__dirname));
 
-const GEMINI_API_KEY = (process.env.GEMINI_API_KEY || '').trim();
-const IMAGE_API_KEY = (process.env.IMAGE_API_KEY || '').trim();
+// Environment Variables से कीज़ सुरक्षित रूप से पढ़ना (नए-पुराने संभावित नामों के साथ)
+function readEnvList(names) {
+  const list = [];
+  for (const name of names) {
+    const val = process.env[name];
+    if (typeof val === 'string' && val.trim()) {
+      // यदि किसी ने कॉमा से दो कीज़ भी एक साथ डाल दी हों तो उन्हें भी अलग कर लें
+      val
+        .split(',')
+        .map((s) => s.trim())
+        .filter(Boolean)
+        .forEach((k) => {
+          if (!list.includes(k)) list.push(k);
+        });
+    }
+  }
+  return list;
+}
 
-let cachedModels = null;
-let cachedAt = 0;
-const CACHE_TTL_MS = 1000 * 60 * 60; // 1 घंटा कैश
+function getKeysConfig() {
+  const geminiKeys = readEnvList([
+    'GEMINI_API_KEY',
+    'GEMINI_KEY',
+    'GOOGLE_API_KEY',
+    'GEMINI_API_KEY_1',
+    'GEMINI_API_KEY_2',
+    'GEMINI_BACKUP_KEY'
+  ]);
 
-// TTS, ऑडियो, लाइव, इमेज या एम्बेडिंग मॉडलों को चैट सूची से हटाने का फ़िल्टर
+  const openaiKeys = readEnvList([
+    'OPENAI_API_KEY',
+    'OPENAI_KEY',
+    'OPENAI_BACKUP_KEY'
+  ]);
+
+  const replicateTokens = readEnvList([
+    'REPLICATE_API_TOKEN',
+    'REPLICATE_TOKEN',
+    'REPLAVITY_API_TOKEN',
+    'REPLAVITY_TOKEN'
+  ]);
+
+  const imageKeys = readEnvList([
+    'IMAGE_API_KEY',
+    'POLLINATIONS_API_KEY'
+  ]);
+
+  const preferredGeminiModel = (
+    process.env.GEMINI_MODEL ||
+    process.env.CHAT_MODEL ||
+    ''
+  )
+    .replace(/^models\//, '')
+    .trim();
+
+  const preferredOpenAiModel = (
+    process.env.OPENAI_MODEL || ''
+  ).trim();
+
+  const preferredReplicateModel = (
+    process.env.REPLICATE_IMAGE_MODEL ||
+    process.env.REPLICATE_MODEL ||
+    'black-forest-labs/flux-schnell'
+  ).trim();
+
+  return {
+    geminiKeys,
+    openaiKeys,
+    replicateTokens,
+    imageKeys,
+    preferredGeminiModel,
+    preferredOpenAiModel,
+    preferredReplicateModel
+  };
+}
+
+// कैश ताकि हर सवाल पर बार-बार मॉडल सूची खोजने में समय बर्बाद न हो
+let modelCache = {
+  geminiModels: [],
+  workingGeminiModel: '',
+  workingOpenAiModel: '',
+  workingReplicateModel: '',
+  updatedAt: 0
+};
+const CACHE_TTL_MS = 1000 * 60 * 60; // 1 घंटा
+
+// TTS, ऑडियो, लाइव, इमेज या एम्बेडिंग मॉडलों को टेक्स्ट चैट से बाहर रखने का फ़िल्टर
 function isChatTextModel(modelName) {
   if (!modelName || typeof modelName !== 'string') return false;
   const clean = modelName.replace(/^models\//, '').toLowerCase();
@@ -45,7 +124,8 @@ function isChatTextModel(modelName) {
   return true;
 }
 
-async function fetchWithTimeout(url, options = {}, timeoutMs = 10000) {
+// टाइमआउट के साथ fetch ताकि कोई भी रिक्वेस्ट लंबे समय तक न अटके
+async function fetchWithTimeout(url, options = {}, timeoutMs = 12000) {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
   try {
@@ -55,23 +135,31 @@ async function fetchWithTimeout(url, options = {}, timeoutMs = 10000) {
   }
 }
 
+// सर्वर और कीज़ की स्थिति जांचने का रूट
 app.get('/api/health', (req, res) => {
+  const cfg = getKeysConfig();
   res.json({
     ok: true,
-    hasGeminiKey: Boolean(GEMINI_API_KEY),
-    hasImageKey: Boolean(IMAGE_API_KEY),
-    cachedModels
+    chatPair: {
+      geminiKeysCount: cfg.geminiKeys.length,
+      openaiKeysCount: cfg.openaiKeys.length,
+      workingGeminiModel: modelCache.workingGeminiModel || null,
+      workingOpenAiModel: modelCache.workingOpenAiModel || null
+    },
+    imagePair: {
+      replicateTokensCount: cfg.replicateTokens.length,
+      imageKeysCount: cfg.imageKeys.length,
+      workingReplicateModel: modelCache.workingReplicateModel || null
+    }
   });
 });
 
-async function fetchAvailableChatModels() {
+// लाइव API से उपलब्ध Gemini चैट मॉडलों की सूची निकालना
+async function discoverGeminiModels(geminiKeys, preferredModel) {
   const now = Date.now();
-  if (cachedModels && cachedModels.length > 0 && now - cachedAt < CACHE_TTL_MS) {
-    return cachedModels;
-  }
-
   const defaults = [
-    process.env.GEMINI_MODEL,
+    preferredModel,
+    modelCache.workingGeminiModel,
     'gemini-2.5-flash',
     'gemini-2.5-flash-lite',
     'gemini-2.0-flash',
@@ -80,15 +168,18 @@ async function fetchAvailableChatModels() {
     .map((m) => (typeof m === 'string' ? m.replace(/^models\//, '').trim() : ''))
     .filter((m) => isChatTextModel(m));
 
-  let discovered = [];
-  if (GEMINI_API_KEY) {
-    try {
-      const url = `https://generativelanguage.googleapis.com/v1beta/models?key=${encodeURIComponent(GEMINI_API_KEY)}`;
-      const res = await fetchWithTimeout(url, {}, 6000);
-      if (res.ok) {
+  let liveModels = [];
+  if (modelCache.geminiModels.length > 0 && now - modelCache.updatedAt < CACHE_TTL_MS) {
+    liveModels = modelCache.geminiModels;
+  } else {
+    for (const apiKey of geminiKeys) {
+      try {
+        const url = `https://generativelanguage.googleapis.com/v1beta/models?key=${encodeURIComponent(apiKey)}`;
+        const res = await fetchWithTimeout(url, {}, 6000);
+        if (!res.ok) continue;
         const data = await res.json();
         if (Array.isArray(data.models)) {
-          discovered = data.models
+          liveModels = data.models
             .filter(
               (m) =>
                 typeof m.name === 'string' &&
@@ -97,126 +188,291 @@ async function fetchAvailableChatModels() {
                   m.supportedGenerationMethods.includes('generateContent'))
             )
             .map((m) => m.name.replace(/^models\//, ''));
+          if (liveModels.length > 0) {
+            modelCache.geminiModels = liveModels;
+            modelCache.updatedAt = now;
+            break;
+          }
         }
+      } catch (_) {
+        // अगली की या डिफ़ॉल्ट मॉडल पर चलें
       }
-    } catch (_) {
-      // अनदेखा करें, डिफ़ॉल्ट सूची काम करेगी
     }
   }
 
-  // डिफ़ॉल्ट तेज़ चैट मॉडलों को आगे रखें और लाइव सूची के बाकी चैट मॉडलों को पीछे जोड़ें
-  const merged = [...defaults, ...discovered].filter(
+  return [...defaults, ...liveModels].filter(
     (item, idx, arr) => item && isChatTextModel(item) && arr.indexOf(item) === idx
   );
-
-  if (merged.length > 0) {
-    cachedModels = merged;
-    cachedAt = now;
-  }
-
-  return merged.length > 0 ? merged : ['gemini-2.5-flash', 'gemini-2.0-flash'];
 }
 
-async function callGeminiChat(modelName, promptText) {
-  const url = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(modelName)}:generateContent?key=${encodeURIComponent(GEMINI_API_KEY)}`;
-  const response = await fetchWithTimeout(
-    url,
-    {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        contents: [{ parts: [{ text: promptText }] }]
-      })
-    },
-    12000
-  );
-
-  const data = await response.json().catch(() => ({}));
-
-  if (!response.ok) {
-    const msg = data.error?.message || `HTTP ${response.status}`;
-    const err = new Error(msg);
-    err.status = response.status;
-    throw err;
+// पेयर 1A: Gemini से चैट जवाब लाना (मल्टी-की + मल्टी-मॉडल ऑटो-हील)
+async function runGeminiPair(promptText, cfg) {
+  if (!cfg.geminiKeys.length) {
+    throw new Error('Gemini की उपलब्ध नहीं है।');
   }
 
-  const reply =
-    data.candidates?.[0]?.content?.parts
-      ?.map((p) => p.text)
-      .filter(Boolean)
-      .join('\n') || 'कोई जवाब नहीं मिला।';
+  const models = await discoverGeminiModels(cfg.geminiKeys, cfg.preferredGeminiModel);
+  let lastErr = 'Gemini से जवाब नहीं मिल सका।';
 
-  return reply;
-}
+  for (const modelName of models.slice(0, 6)) {
+    for (const apiKey of cfg.geminiKeys) {
+      try {
+        const url = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(modelName)}:generateContent?key=${encodeURIComponent(apiKey)}`;
+        const res = await fetchWithTimeout(
+          url,
+          {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              contents: [{ parts: [{ text: promptText }] }]
+            })
+          },
+          12000
+        );
 
-async function generateFastReply(promptText) {
-  const candidates = await fetchAvailableChatModels();
-  let lastError = 'जवाब नहीं मिल सका।';
+        const data = await res.json().catch(() => ({}));
+        if (res.ok) {
+          const reply =
+            data.candidates?.[0]?.content?.parts
+              ?.map((p) => p.text)
+              .filter(Boolean)
+              .join('\n') || '';
+          if (reply.trim()) {
+            modelCache.workingGeminiModel = modelName;
+            modelCache.updatedAt = Date.now();
+            return { reply: reply.trim(), provider: `Gemini (${modelName})` };
+          }
+        }
 
-  for (const modelName of candidates) {
-    if (!isChatTextModel(modelName)) continue;
-
-    try {
-      const reply = await callGeminiChat(modelName, promptText);
-      // सफल हुए मॉडल को सबसे ऊपर रखें
-      cachedModels = [modelName, ...candidates.filter((m) => m !== modelName)];
-      cachedAt = Date.now();
-      return { reply, modelUsed: modelName };
-    } catch (err) {
-      const msg = err.message || 'त्रुटि';
-      lastError = `${modelName}: ${msg}`;
-
-      if (/API key not valid|API_KEY_INVALID/i.test(msg)) {
-        throw new Error('GEMINI_API_KEY सही नहीं है। कृपया Render में सही की डालें।');
+        lastErr = data.error?.message || `HTTP ${res.status}`;
+      } catch (err) {
+        lastErr = err.name === 'AbortError' ? 'Gemini Timeout' : err.message;
       }
-
-      // कोटा/रेट लिमिट/मॉडल न मिलने पर अगले चैट मॉडल पर तुरंत आगे बढ़ें
-      continue;
     }
   }
 
-  throw new Error(lastError);
+  throw new Error(lastErr);
 }
 
+// पेयर 1B: OpenAI से चैट जवाब लाना (बैकअप पेयर)
+async function runOpenAiPair(promptText, cfg) {
+  if (!cfg.openaiKeys.length) {
+    throw new Error('OpenAI की उपलब्ध नहीं है।');
+  }
+
+  const models = [
+    cfg.preferredOpenAiModel,
+    modelCache.workingOpenAiModel,
+    'gpt-4o-mini',
+    'gpt-4.1-mini'
+  ].filter((m, idx, arr) => m && arr.indexOf(m) === idx);
+
+  let lastErr = 'OpenAI से जवाब नहीं मिल सका।';
+
+  for (const model of models) {
+    for (const apiKey of cfg.openaiKeys) {
+      try {
+        const res = await fetchWithTimeout(
+          'https://api.openai.com/v1/chat/completions',
+          {
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/json',
+              Authorization: `Bearer ${apiKey}`
+            },
+            body: JSON.stringify({
+              model,
+              messages: [
+                {
+                  role: 'system',
+                  content: 'आप एक तेज़ और मददगार AI असिस्टेंट हैं। स्पष्ट और सरल भाषा में जवाब दें।'
+                },
+                { role: 'user', content: promptText }
+              ]
+            })
+          },
+          12000
+        );
+
+        const data = await res.json().catch(() => ({}));
+        if (res.ok) {
+          const reply = data.choices?.[0]?.message?.content?.trim() || '';
+          if (reply) {
+            modelCache.workingOpenAiModel = model;
+            return { reply, provider: `OpenAI (${model})` };
+          }
+        }
+
+        lastErr = data.error?.message || `HTTP ${res.status}`;
+      } catch (err) {
+        lastErr = err.name === 'AbortError' ? 'OpenAI Timeout' : err.message;
+      }
+    }
+  }
+
+  throw new Error(lastErr);
+}
+
+// पेयर 1 रूट: बातचीत और तेज़ वॉइस जवाब (Gemini -> OpenAI ऑटो-फ़ॉलबैक)
 app.post('/api/chat', async (req, res) => {
-  try {
-    if (!GEMINI_API_KEY) {
-      return res.status(400).json({ error: 'सर्वर में GEMINI_API_KEY सेट नहीं है।' });
-    }
+  const prompt = typeof req.body?.prompt === 'string' ? req.body.prompt.trim() : '';
+  if (!prompt) {
+    return res.status(400).json({ error: 'कृपया कोई सवाल या मैसेज लिखें।' });
+  }
 
-    const prompt = typeof req.body?.prompt === 'string' ? req.body.prompt.trim() : '';
-    if (!prompt) {
-      return res.status(400).json({ error: 'कृपया कोई सवाल या मैसेज लिखें।' });
-    }
-
-    const result = await generateFastReply(prompt);
-    return res.json({
-      reply: result.reply,
-      modelUsed: result.modelUsed
-    });
-  } catch (err) {
-    return res.status(500).json({
-      error: err.message || 'बातचीत में त्रुटि आई।'
+  const cfg = getKeysConfig();
+  if (!cfg.geminiKeys.length && !cfg.openaiKeys.length) {
+    return res.status(400).json({
+      error: 'सर्वर में GEMINI_API_KEY या OPENAI_API_KEY सेट नहीं है।'
     });
   }
+
+  const errors = [];
+
+  if (cfg.geminiKeys.length) {
+    try {
+      const result = await runGeminiPair(prompt, cfg);
+      return res.json({ reply: result.reply, modelUsed: result.provider });
+    } catch (err) {
+      errors.push(`Gemini: ${err.message}`);
+    }
+  }
+
+  if (cfg.openaiKeys.length) {
+    try {
+      const result = await runOpenAiPair(prompt, cfg);
+      return res.json({ reply: result.reply, modelUsed: result.provider });
+    } catch (err) {
+      errors.push(`OpenAI: ${err.message}`);
+    }
+  }
+
+  return res.status(500).json({
+    error: errors.join(' | ') || 'बातचीत में त्रुटि आई।'
+  });
 });
 
+// पेयर 2A: Replicate से फ़ोटो/डिज़ाइन बनाना
+async function runReplicateImagePair(prompt, cfg) {
+  if (!cfg.replicateTokens.length) {
+    throw new Error('Replicate टोकन सेट नहीं है।');
+  }
+
+  const modelsToTry = [
+    cfg.preferredReplicateModel,
+    modelCache.workingReplicateModel,
+    'black-forest-labs/flux-schnell',
+    'black-forest-labs/flux-dev'
+  ].filter((m, idx, arr) => m && arr.indexOf(m) === idx);
+
+  let lastErr = 'Replicate से फ़ोटो नहीं बन सकी।';
+
+  for (const modelSlug of modelsToTry) {
+    for (const token of cfg.replicateTokens) {
+      try {
+        const url = `https://api.replicate.com/v1/models/${modelSlug}/predictions`;
+        const res = await fetchWithTimeout(
+          url,
+          {
+            method: 'POST',
+            headers: {
+              Authorization: `Bearer ${token}`,
+              'Content-Type': 'application/json',
+              Prefer: 'wait=20'
+            },
+            body: JSON.stringify({
+              input: {
+                prompt,
+                output_format: 'png'
+              }
+            })
+          },
+          25000
+        );
+
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok) {
+          lastErr = data.detail || data.error || `Replicate HTTP ${res.status}`;
+          continue;
+        }
+
+        let prediction = data;
+        let attempts = 0;
+        while (
+          prediction &&
+          prediction.status !== 'succeeded' &&
+          prediction.status !== 'failed' &&
+          prediction.status !== 'canceled' &&
+          prediction.urls?.get &&
+          attempts < 6
+        ) {
+          await new Promise((r) => setTimeout(r, 1500));
+          const pollRes = await fetchWithTimeout(
+            prediction.urls.get,
+            { headers: { Authorization: `Bearer ${token}` } },
+            10000
+          );
+          prediction = await pollRes.json().catch(() => prediction);
+          attempts += 1;
+        }
+
+        if (prediction?.status === 'succeeded') {
+          const out = prediction.output;
+          const imageUrl = Array.isArray(out) ? out[0] : out;
+          if (typeof imageUrl === 'string' && imageUrl.startsWith('http')) {
+            modelCache.workingReplicateModel = modelSlug;
+            return { imageUrl, provider: `Replicate (${modelSlug})` };
+          }
+        }
+
+        lastErr = prediction?.error || 'Replicate से इमेज URL नहीं मिला।';
+      } catch (err) {
+        lastErr = err.name === 'AbortError' ? 'Replicate Timeout' : err.message;
+      }
+    }
+  }
+
+  throw new Error(lastErr);
+}
+
+// पेयर 2B: सुरक्षित इमेज फ़ॉलबैक
+function buildFallbackImageUrl(prompt, cfg) {
+  const encodedPrompt = encodeURIComponent(prompt);
+  const seed = Math.floor(Math.random() * 1000000);
+  const keyParam = cfg.imageKeys.length
+    ? `&key=${encodeURIComponent(cfg.imageKeys[0])}`
+    : '';
+  return `https://image.pollinations.ai/prompt/${encodedPrompt}?nologo=true&seed=${seed}${keyParam}`;
+}
+
+// पेयर 2 रूट: फ़ोटो और डिज़ाइन बनाना (Replicate -> फ़ॉलबैक)
 app.post('/api/image', async (req, res) => {
-  try {
-    const rawPrompt = typeof req.body?.prompt === 'string' ? req.body.prompt.trim() : '';
-    const prompt = rawPrompt || 'beautiful artistic landscape';
+  const rawPrompt = typeof req.body?.prompt === 'string' ? req.body.prompt.trim() : '';
+  const prompt = rawPrompt || 'highly detailed creative design illustration';
+  const cfg = getKeysConfig();
 
-    const encodedPrompt = encodeURIComponent(prompt);
-    const seed = Math.floor(Math.random() * 1000000);
-    const keyParam = IMAGE_API_KEY ? `&key=${encodeURIComponent(IMAGE_API_KEY)}` : '';
-    const imageUrl = `https://image.pollinations.ai/prompt/${encodedPrompt}?nologo=true&seed=${seed}${keyParam}`;
-
-    return res.json({ imageUrl, prompt });
-  } catch (err) {
-    return res.status(500).json({ error: err.message || 'फ़ोटो बनाने में त्रुटि आई।' });
+  if (cfg.replicateTokens.length) {
+    try {
+      const repResult = await runReplicateImagePair(prompt, cfg);
+      return res.json({
+        imageUrl: repResult.imageUrl,
+        prompt,
+        provider: repResult.provider
+      });
+    } catch (_) {
+      // Replicate में कोटा/क्रेडिट की समस्या हो तो फ़ॉलबैक पर जाएं
+    }
   }
+
+  const fallbackUrl = buildFallbackImageUrl(prompt, cfg);
+  return res.json({
+    imageUrl: fallbackUrl,
+    prompt,
+    provider: 'Fallback'
+  });
 });
 
+// फ़्रंटएंड index.html सर्व करना
 app.get('/', (req, res) => {
   if (fs.existsSync(publicIndexHtml)) {
     return res.sendFile(publicIndexHtml);
@@ -227,6 +483,7 @@ app.get('/', (req, res) => {
   return res.status(404).send('index.html नहीं मिली।');
 });
 
+// सर्वर को क्रैश होने से बचाने वाला अंतिम सेफ्टी हैंडलर
 app.use((err, req, res, next) => {
   console.error('Server error:', err);
   res.status(500).json({ error: 'सर्वर में त्रुटि आई।' });
